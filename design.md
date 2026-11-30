@@ -189,6 +189,7 @@ typedef struct {
     } rx;
 
     svt_cb_t cb; // колбэки
+    bool is_be_platform; // флаг означающий применение BigEndian на платформе
 } svt_ctx_t;
 ```
 
