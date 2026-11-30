@@ -229,4 +229,48 @@ SvirisTel реализует два независимых канала Tx и Rx
 
 ### Пример использования
 
-TODO
+```c
+// --- Колбэки ---
+
+static void on_tx_write(svt_ctx* ctx, uint8_t* data, uint32_t size) {
+    uart_write(data, size);          // ушло в физический интерфейс
+}
+
+static void on_tx_end(svt_ctx* ctx, uint8_t result) {
+    // кадр передан (result == 0) — можно переиспользовать буфер payload
+}
+
+static void on_rx_start(svt_ctx* ctx, uint8_t id, uint16_t length) {
+    // готовим приём SDU длиной length
+}
+
+static void on_rx_data(svt_ctx* ctx, uint8_t* data, uint32_t size) {
+    // дописываем принятый сегмент в буфер SDU
+}
+
+static void on_rx_end(svt_ctx* ctx, uint8_t result) {
+    if (result == 0) {
+        // кадр принят целиком — обрабатываем SDU
+    }
+}
+
+// --- Использование ---
+
+int main(void) {
+    static svt_ctx_t ctx;
+    svt_cb_t cb = { on_tx_write, on_tx_end, on_rx_start, on_rx_data, on_rx_end };
+    svt_init(&ctx, &cb);
+
+    uint8_t payload[] = "hello";                 // SDU
+    svt_tx(&ctx, 0x01, payload, sizeof(payload) - 1);
+
+    uint8_t rxbuf[64];
+    for (;;) {
+        svt_poll(&ctx);                          // проталкивает кадр в сеть
+        size_t n = uart_read(rxbuf, sizeof(rxbuf));
+        if (n) svt_rx(&ctx, rxbuf, n);           // скармливает принятые байты
+    }
+}
+```
+
+Один контекст на канал, пять колбэков, цикл из двух вызовов — вся передача и приём.
