@@ -131,6 +131,7 @@ step():                            // один вызов = один отпра�
     ohb_pos          = 0
     insert_mode      = false
     update_window_end()
+    write_byte_to_segment(0x00)    // начальный разделитель кадра
     state = CONTINUE
     goto CONTINUE_BODY             // PDU может поместиться в первый же сегмент
 
