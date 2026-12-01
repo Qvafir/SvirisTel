@@ -177,76 +177,93 @@ CRC-16/IBM-SDLC: полином `0x1021`, init `0xFFFF`, refin=false, refout=tru
 ### Публичные типы данных
 
 ```c
-// структура указателей на обработчики колбэков
+//Коды результата обратных вызовов `on_tx_end` и `on_rx_end`:
+typedef enum {
+    SVT_OK         = 0,   // кадр передан/принят целиком без ошибок
+    SVT_ERR_RESYNC,       // приём: внеочередной 0x00 внутри кадра
+    SVT_ERR_BADCRC,       // приём: несовпадение контрольной суммы
+    SVT_ERR_BADPDL,       // приём: кадр короче заявленного (ранний конец)
+    SVT_ERR_BADFRM,       // приём: кадр длиннее заявленного/лимита
+    SVT_ERR_ABORT,        // приём/передача: прервано пользователем
+} svt_result_t;
+
+
+typedef struct svt_ctx svt_ctx_t;   // преддекларация для таблицы колбэков
+
+// таблица указателей на обработчики колбэков
 typedef struct {
-    // Отправка данных в физический интерфейс
-    void (*on_tx_write) (svt_ctx* ctx, uint8_t* data, uint32_t size);
+    // Отправка данных в физический интерфейс (порция данных действительна только внутри вызова)
+    void (*on_tx_write) (svt_ctx_t* ctx, uint8_t* data, uint32_t size);
     // Завершение передачи с кодом результата
-    void (*on_tx_end) (svt_ctx* ctx, uint8_t result);
-    
-    // Уведомление о начале приёма кадра
-    void (*on_rx_start) (svt_ctx* ctx, uint8_t id, uint16_t length);
-    // Осуществлен прием данных
-    void (*on_rx_data) (svt_ctx* ctx, uint8_t* data, uint32_t size);
-    // Завершен приём кадра
-    void (*on_rx_end) (svt_ctx* ctx, uint8_t result);
+    void (*on_tx_end)   (svt_ctx_t* ctx, svt_result_t result);
+
+    // Уведомление о начале приёма кадра (id = PID, length = длина SDU)
+    void (*on_rx_start) (svt_ctx_t* ctx, uint8_t id, uint16_t length);
+    // Осуществлен прием данных (указатель действителен только внутри вызова)
+    void (*on_rx_data)  (svt_ctx_t* ctx, uint8_t* data, uint32_t size);
+    // Завершен приём кадра (0 — кадр легитимен, иначе — код ошибки)
+    void (*on_rx_end)   (svt_ctx_t* ctx, svt_result_t result);
 } svt_cb_t;
 
 // структура контекста
-typedef struct {
+struct svt_ctx {
     struct {
-        uint8_t header[4];         // {OHB, PID, SDL_H, SDL_L}
+        uint8_t header[4];         // {заглушка 0x00 для OHB, PID, SDL_H, SDL_L}
         uint8_t* sdu;              // указатель на передаваемые данные
         uint8_t trailer[2];        // {CRC_H, CRC_L}
-       
-        // подструктура непрерывного доступа к данным
+
+        // подструктура непрерывного доступа к данным (виртуальная конкатенация)
         struct {
-            const uint8_t* ptr[3]; // Указатели на данные
-            size_t         len[3]; // Длины каждого сегмента
-            size_t         off[4]; // Накопленные смещения: [0, len0, len0+len1, total]
+            const uint8_t* ptr[3]; // указатели на 3 сегмента: header, sdu, trailer
+            size_t         len[3]; // длины сегментов
+            size_t         off[4]; // накопленные смещения: [0, len0, len0+len1, total]
         } pdu_vbuf;
 
-        uint32_t window_start;     // первый ещё не скопированный байт PDU
-        uint32_t window_end;       // конец окна (не включая)
+        uint32_t window_start;     // курсор: первый ещё не скопированный байт PDU
+        uint32_t window_end;       // конец копируемого в текущем вызове окна (не включая)
         uint32_t ohb_pos;          // позиция в PDU, где должен стоять очередной OHB
-        bool insert_mode;          // false: в ohb_pos лежит ноль (placeholder или данные 0x00), OHB его заменяет
-                                   // true: в ohb_pos данные, OHB нужно вставить перед ними (после кода 0xFF)
+        bool     insert_mode;      // см. FSM кодера (эквивалент ohb_extra)
+        uint8_t  state;            // FSM кодера: IDLE | START | BODY | END
     } tx;
-    
+
     struct {
-        bool in_frame;      // 1 — идёт приём кадра, 0 — ожидание разделителя (синхронизация)
-        bool ohb_forced;    //следующий OHB форсированный (вставлен в разрез PDU, не заменяет 0)
-        uint8_t pid;
-        uint16_t sdl;
-        uint16_t crc;
-        uint32_t ohb_pos;   //позиция следующего OHB относительно начала обрабатываемого сегмента
+        bool     in_frame;         // 1 — идёт приём кадра, 0 — ожидание разделителя (ресинхронизация)
+        bool     ohb_forced;       // следующий OHB форсированный (служебный), не восстанавливает нуль
+        uint8_t  stage;            // FSM десериализатора: PID | SDL | SDU | CRC
+        uint8_t  pid;              // кэш PID
+        uint16_t sdl;              // кэш длины SDU
+        uint16_t crc;              // инкрементальная CRC
+        uint16_t pdu_len;          // байт PDU (PID..CRC), принятых в текущем кадре
+        uint32_t ohb_pos;          // позиция следующего OHB в координатах текущего сегмента
     } rx;
 
-    svt_cb_t cb; // колбэки
-    bool is_be_platform; // флаг означающий применение BigEndian на платформе
-} svt_ctx_t;
+    svt_cb_t cb;                   // колбэки
+    bool is_be_platform;           // признак BigEndian на платформе
+};
 ```
 
 ### Публичные функции
 
-``` c
-// Инициализировать контекст
-void svt_init(svt_ctx* ctx, svt_cb* callbacks);
+```c
+// Инициализировать контекст (автоматически определяет порядок байт платформы)
+void svt_init(svt_ctx_t* ctx, const svt_cb_t* callbacks);
 
-// Принудительно прекратить процесс передачи данных
-void svt_reset_tx(svt_ctx* ctx);
+// Принудительно прекратить процесс передачи данных (если передача активна)
+void svt_reset_tx(svt_ctx_t* ctx);
 
-// Передать данные в сеть
-void svt_tx(svt_ctx* ctx, uint8_t id, uint8_t* payload, uint16_t size);
+// Передать данные в сеть.
+void svt_tx(svt_ctx_t* ctx, uint8_t id, uint8_t* payload, uint16_t size);
 
-// Принудительно прекратить процесс приема кадра
-void svt_reset_rx(svt_ctx* ctx);
+// Принудительно прекратить процесс приема кадра (если приём активен)
+void svt_reset_rx(svt_ctx_t* ctx);
 
-// Обработать принятый сегмент потока байт из сети (вернет количество потребленныйх байт сегмента)
-size_t svt_rx(svt_ctx* ctx, uint8_t* segment, size_t size);
+// Обработать принятый сегмент потока байт из сети.
+// Возвращает количество потреблённых байт сегмента; 
+// непотреблённый хвост необходимо передать повторно следующим вызовом.
+size_t svt_rx(svt_ctx_t* ctx, uint8_t* segment, size_t size);
 
-// Опросить состояние
-void svt_tx_poll(svt_ctx* ctx);
+// Опрос состояния: сформировать и отправить один сегмент кадра передачи
+void svt_tx_poll(svt_ctx_t* ctx);
 ```
 
 ### Диаграмма каналов API
@@ -265,35 +282,35 @@ Application / Tx                      |                         Application / Rx
 Network / Tx                          |                             Network / Rx
 ```
 
-Для лучшего представления API, его можно подедить на 2 потока и 2 стороны, в сумме 4 секции.
+Для лучшего представления API его можно поделить на 2 потока и 2 стороны, в сумме 4 секции.
 
-Сторона прикладного уровня ("Application") соответствует коду обрабатывающему все что выше канального уровня (по модели OSI) реализуемого SvirisTel, а сторона сетевого ("Network") - всему что ниже.
+Сторона прикладного уровня ("Application") соответствует коду, обрабатывающему всё, что выше канального уровня (по модели OSI), реализуемого SvirisTel; сторона сетевого ("Network") — всему, что ниже.
 
-Функция опроса состояния `svt_tx_poll()` находится на границе 2х сегментов осуществляя связь сетевого и прикладного уровней по каналу передачи данных.
+Функция опроса состояния `svt_tx_poll()` находится на границе двух сегментов, осуществляя связь сетевого и прикладного уровней по каналу передачи данных.
 
 ### Пример использования
 
 ```c
 // --- Колбэки ---
 
-static void on_tx_write(svt_ctx* ctx, uint8_t* data, uint32_t size) {
-    uart_write(data, size);          // ушло в физический интерфейс
+static void on_tx_write(svt_ctx_t* ctx, uint8_t* data, uint32_t size) {
+    uart_write(data, size);          // ушло в физический интерфейс (синхронно)
 }
 
-static void on_tx_end(svt_ctx* ctx, uint8_t result) {
-    // кадр передан (result == 0) — можно переиспользовать буфер payload
+static void on_tx_end(svt_ctx_t* ctx, svt_result_t result) {
+    // result == SVT_OK — кадр передан, можно переиспользовать буфер payload
 }
 
-static void on_rx_start(svt_ctx* ctx, uint8_t id, uint16_t length) {
+static void on_rx_start(svt_ctx_t* ctx, uint8_t id, uint16_t length) {
     // готовим приём SDU длиной length
 }
 
-static void on_rx_data(svt_ctx* ctx, uint8_t* data, uint32_t size) {
-    // дописываем принятый сегмент в буфер SDU
+static void on_rx_data(svt_ctx_t* ctx, uint8_t* data, uint32_t size) {
+    // копируем принятый сегмент в буфер SDU (указатель не сохранять!)
 }
 
-static void on_rx_end(svt_ctx* ctx, uint8_t result) {
-    if (result == 0) {
+static void on_rx_end(svt_ctx_t* ctx, svt_result_t result) {
+    if (result == SVT_OK) {
         // кадр принят целиком — обрабатываем SDU
     }
 }
@@ -309,15 +326,23 @@ int main(void) {
     svt_tx(&ctx, 0x01, payload, sizeof(payload) - 1);
 
     uint8_t rxbuf[64];
+    size_t  pending = 0;                          // непотреблённый хвост сегмента
     for (;;) {
-        svt_tx_poll(&ctx);                          // проталкивает кадр в сеть
-        size_t n = uart_read(rxbuf, sizeof(rxbuf));
-        if (n) svt_rx(&ctx, rxbuf, n);           // скармливает принятые байты
+        svt_tx_poll(&ctx);                        // проталкивает кадр в сеть
+
+        size_t n = uart_read(rxbuf + pending, sizeof(rxbuf) - pending);
+        if (!n) continue;
+        n += pending;
+        size_t used = svt_rx(&ctx, rxbuf, n);     // скармливает принятые байты
+        pending = n - used;                       // переносим хвост в начало
+        if (pending && used) memmove(rxbuf, rxbuf + used, pending);
     }
 }
 ```
 
 Один контекст на канал, пять колбэков, цикл из двух вызовов — вся передача и приём.
+
+Обратите внимание: возвращаемое значение `svt_rx` обязательно учитывать, так как сегмент может быть потреблён не полностью.
 
 ## Реализация
 
